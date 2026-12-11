@@ -19,14 +19,22 @@ const path = root + '/' + machine_id
 const running = { machine_id, status: { phase: 'running', last_transition_at: '2026-01-01T00:00:00Z' } }
 const provider = () => dedalus({ apiKey: 'test-only' })
 
+function multiProviderClient() {
+  const create = vi.fn().mockResolvedValue({ instanceId: 'fallback-id', provider: 'backup' })
+  const backup = { name: 'backup', instances: { create, getById: vi.fn(), destroy: vi.fn() } }
+  const client = compute({ providers: [provider(), backup], providerStrategy: 'priority', fallbackOnError: true })
+  return { client, create }
+}
+
 // Exercise the real SDK's serialization, routing and pagination without a network.
 function mockApi(...responses: unknown[]) {
-  const requests: { method: string, path: string, body?: unknown }[] = []
+  const requests: { method: string, path: string, body?: unknown, idempotencyKey: string | null }[] = []
   vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
     const url = new URL(input)
     requests.push({
       method: init.method ?? 'GET', path: url.pathname + url.search,
       body: init.body ? JSON.parse(String(init.body)) : undefined,
+      idempotencyKey: new Headers(init.headers).get('Idempotency-Key'),
     })
     const next = responses.shift()
     if (next === undefined) return Response.json({ message: 'Unexpected request' }, { status: 400 })
@@ -45,8 +53,8 @@ describe('Dedalus API adapter', () => {
     const calls = mockApi({ machine_id }, running, running,
       { execution_id: 'job', status: 'queued', retry_after_ms: 1 },
       { status: 'failed', exit_code: 17 }, { stdout: 'hello', stderr: 'error' }, {})
-    compute.setConfig({ providers: [provider()], fallbackOnError: false })
-    const vm = await compute.instances.create({ provider: 'dedalus', sizeClass: 'md', envs: { A: 'one' } })
+    const client = compute({ provider: provider() })
+    const vm = await client.instances.create({ sizeClass: 'md', envs: { A: 'one' } })
     expect(vm.provider).toBe('dedalus')
     expect(calls[0].body).toEqual({ vcpu: 2, memory_mib: 4096, storage_gib: 10, autosleep: '300s' })
     expect(await vm.getInfo()).toMatchObject({ id: machine_id, status: 'running' })
@@ -62,17 +70,43 @@ describe('Dedalus API adapter', () => {
   it('keeps pinned creates on Dedalus and permits unpinned fallback after a billing rejection', async () => {
     const denied = () => Response.json({ message: 'credit unavailable' }, { status: 402 })
     mockApi(denied(), denied())
-    const create = vi.fn().mockResolvedValue({ instanceId: 'fallback-id', provider: 'backup' })
-    const backup = { name: 'backup', instances: { create, getById: vi.fn(), destroy: vi.fn() } }
-    compute.setConfig({ providers: [provider(), backup], providerStrategy: 'priority', fallbackOnError: true })
-    await expect(compute.instances.create({ provider: 'dedalus' })).rejects.toMatchObject({ status: 402 })
+    const { client, create } = multiProviderClient()
+    await expect(client.instances.create({ provider: 'dedalus' })).rejects.toMatchObject({ status: 402 })
     expect(create).not.toHaveBeenCalled()
-    expect((await compute.instances.create()).provider).toBe('backup')
+    expect((await client.instances.create()).provider).toBe('backup')
     expect(create).toHaveBeenCalledOnce()
   })
 
+  it('lets the SDK retry a transient create with the same idempotency key', async () => {
+    const busy = Response.json({ error_code: 'DEPENDENCY_UNAVAILABLE', retryable: true },
+      { status: 503, headers: { 'retry-after-ms': '1' } })
+    const calls = mockApi(busy, { machine_id }, running)
+    const { client, create } = multiProviderClient()
+    const vm = await client.instances.create({ templateId: 'img-test' })
+    expect(vm.instanceId).toBe(machine_id)
+    expect(calls[0].idempotencyKey).toBeTruthy()
+    expect(calls[0].body).toMatchObject({ image_id: 'img-test' })
+    expect(calls[1]).toEqual(calls[0])
+    expect(create).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['truncated JSON', new Response('{"machine_id":', { status: 202, headers: { 'Content-Type': 'application/json' } })],
+    ['empty body', new Response(null, { status: 204 })],
+    ['missing ID', Response.json({ phase: 'accepted' }, { status: 202 })],
+    ['unexpected redirect', new Response(null, { status: 303 })],
+    ['lost response', Response.json({}, { status: 503, headers: { 'x-should-retry': 'false' } })],
+  ])('does not start another VM after an ambiguous create (%s)', async (_, response) => {
+    const calls = mockApi(response)
+    const { client, create } = multiProviderClient()
+    await expect(client.instances.create()).rejects.toMatchObject({ fallback: false })
+    expect(create).not.toHaveBeenCalled()
+    expect(calls).toHaveLength(1)
+  })
+
   it('propagates timeouts and refuses partial output from the filesystem fallback', async () => {
-    mockApi(running, { status: 'failed', error_code: 'execution_timed_out' },
+    mockApi(running, { status: 'queued', execution_id: 'slow', retry_after_ms: 1 },
+      { status: 'failed', error_code: 'EXECUTION_TIMED_OUT', execution_id: 'slow' },
       { status: 'succeeded', exit_code: 0, execution_id: 'job' }, { stdout_truncated: true })
     const vm = await provider().instances.getById(machine_id)
     expect((await vm!.runCommand('sleep 10', { timeout: 100 })).exitCode).toBe(124)
@@ -89,16 +123,36 @@ describe('Dedalus API adapter', () => {
   })
 
   it('waits for sleep and wake, and requests only a private URL by default', async () => {
+    const port = { port: 3000, visibility: 'private', url: 'https://port.example.org/abc', application_url: 'https://abc.example.org' }
     const calls = mockApi(running, {}, { status: { phase: 'sleeping' } }, {}, running,
-      { items: [] }, { visibility: 'private', url: 'https://example.org/' },
-      { items: [{ port: 3000, visibility: 'private', url: 'https://example.org/' }] })
+      { items: [] }, port, { items: [port] }, { items: [port] })
     const vm = await provider().instances.getById(machine_id)
     await vm!.pause!()
     await vm!.resume!()
     expect(calls.map(c => c.path)).toEqual([path, path + '/sleep', path, path + '/wake', path])
-    expect(await vm!.getUrl({ port: 3000 })).toBe('https://example.org/')
+    expect(await vm!.getUrl({ port: 3000 })).toBe('https://abc.example.org/')
     expect(calls[6].body).toEqual({ port: 3000, visibility: 'private' })
+    expect(await vm!.getUrl({ port: 3000, protocol: 'wss' })).toBe('wss://abc.example.org/')
     await expect(vm!.getUrl({ port: 3000, public: true })).rejects.toThrow('visibility')
+  })
+
+  it('reuses a port published concurrently without changing its visibility', async () => {
+    const conflict = () => Response.json({ error_code: 'PORT_ALREADY_PUBLISHED', details: { port_id: 'port-abc' } },
+      { status: 409, headers: { 'x-should-retry': 'false' } })
+    const port = { port: 3000, visibility: 'private', application_url: 'https://abc.example.org' }
+    const calls = mockApi(running, { items: [] }, conflict(), port, { items: [] }, conflict(), port)
+    const vm = await provider().instances.getById(machine_id)
+    expect(await vm!.getUrl({ port: 3000 })).toBe('https://abc.example.org/')
+    expect(calls[3]).toMatchObject({ method: 'GET', path: path + '/ports/port-abc' })
+    await expect(vm!.getUrl({ port: 3000, public: true })).rejects.toThrow('visibility')
+  })
+
+  it('does not substitute a browser link or mask other port conflicts', async () => {
+    mockApi(running, { items: [{ port: 3000, visibility: 'private', url: 'https://port.example.org/abc' }] },
+      { items: [] }, Response.json({ error_code: 'INVALID_STATE' }, { status: 409, headers: { 'x-should-retry': 'false' } }))
+    const vm = await provider().instances.getById(machine_id)
+    await expect(vm!.getUrl({ port: 3000 })).rejects.toThrow('application URL')
+    await expect(vm!.getUrl({ port: 3000 })).rejects.toMatchObject({ status: 409 })
   })
 
   it('paginates, handles missing machines and surfaces authorization failures', async () => {

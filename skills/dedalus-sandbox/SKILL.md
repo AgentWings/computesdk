@@ -19,11 +19,12 @@ Example from the adapter README. Configure the provider as described there befor
 import { compute } from 'computesdk'
 import { dedalus } from '@computesdk/dedalus'
 
-compute.setConfig({ providers: [dedalus()] })
-const vm = await compute.instances.create({ provider: 'dedalus', sizeClass: 'xs' })
+const client = compute({ provider: dedalus() })
+const vm = await client.instances.create({ sizeClass: 'xs' })
 try {
-  const result = await vm.runCommand('uname -s && whoami')
-  console.log(result.stdout)
+  const { stdout, stderr, exitCode } = await vm.runCommand('uname -s && whoami')
+  if (exitCode !== 0) throw new Error(`Command exited with ${exitCode}: ${stderr}`)
+  console.log(stdout)
 } finally {
   await vm.destroy()
 }
