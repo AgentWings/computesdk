@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { defineProvider, InstanceSizeError } from '@computesdk/provider'
 import type { ProcessRuntimeOptions } from '@computesdk/provider'
-import Dedalus, { APIError, NotFoundError } from 'dedalus'
+import Dedalus, { APIError, ConflictError, NotFoundError } from 'dedalus'
 
 export interface DedalusConfig extends ProcessRuntimeOptions {
   apiKey?: string
@@ -78,19 +78,22 @@ export function dedalus(config: DedalusConfig = {}) {
           }
           options.signal?.throwIfAborted()
           const createdAt = new Date()
-          const { machine_id } = await client().machines.create({
+          const machine = await client().machines.create({
             vcpu: options.vcpus ?? 1,
             memory_mib: options.memoryMiB ?? 1024,
             storage_gib: config.storageGiB ?? 10,
             autosleep: config.autosleep ?? '300s',
             image_id: options.templateId ?? options.image,
           }).catch((error: unknown) => {
-            // A lost create response could leave a billable VM. Don't retry on a second provider.
-            if (error instanceof APIError && (!error.status || error.status >= 500 || error.status === 408)) {
-              throw Object.assign(error, { fallback: false })
-            }
-            throw error
+            // Only a definitive rejection is safe to reroute. A truncated 202 can throw a JSON parse error.
+            const status = error instanceof APIError ? error.status : undefined
+            if (status && status >= 400 && status < 500 && status !== 408) throw error
+            throw Object.assign(error instanceof Error ? error : new Error(String(error)), { fallback: false })
           })
+          if (!machine?.machine_id) {
+            throw Object.assign(new Error('Dedalus create returned no machine ID'), { fallback: false })
+          }
+          const { machine_id } = machine
           try {
             await waitFor(client(), machine_id, 'running', options.signal)
             const result = handle(machine_id, createdAt, options.timeout)
@@ -165,7 +168,7 @@ export function dedalus(config: DedalusConfig = {}) {
             await delay(job.retry_after_ms || 200, undefined, { signal })
             job = await exec.retrieve(ref, { signal })
           }
-          if (job.error_code === 'execution_timed_out') {
+          if (job.error_code === 'EXECUTION_TIMED_OUT') {
             return { stdout: '', stderr: 'Command timed out', exitCode: 124, durationMs: elapsed() }
           }
           if (job.exit_code == null) {
@@ -189,12 +192,22 @@ export function dedalus(config: DedalusConfig = {}) {
             for await (const item of ports.list({ machine_id })) {
               if (item.port === port) return item
             }
-            return ports.create({ machine_id, port, visibility })
+            try {
+              return await ports.create({ machine_id, port, visibility })
+            } catch (error) {
+              // Another caller may have published this port between list and create.
+              if (!(error instanceof ConflictError)) throw error
+              const body = error.error as { error_code?: string, details?: { port_id?: string } } | undefined
+              const port_id = body?.details?.port_id
+              if (body?.error_code !== 'PORT_ALREADY_PUBLISHED' || !port_id) throw error
+              return ports.retrieve({ machine_id, port_id })
+            }
           }
           const link = await findPort()
           if (link.visibility !== visibility) throw new Error('Existing Dedalus port has different visibility')
-          if (!link.url) throw new Error(`Dedalus port ${port} has no URL (${link.status})`)
-          const url = new URL(link.url)
+          // The share URL is for browser navigation. HTTP clients and WebSockets need the app origin.
+          if (!link.application_url) throw new Error(`Dedalus port ${port} has no application URL (${link.status})`)
+          const url = new URL(link.application_url)
           url.protocol = protocol
           return url.toString()
         },

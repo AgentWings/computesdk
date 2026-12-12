@@ -1,45 +1,66 @@
 # Dedalus Machines
 
-Install `computesdk` and `@computesdk/dedalus` in a Node.js application.
-Set `DEDALUS_API_KEY` on the server using a key from your [Dedalus account](https://www.dedaluslabs.ai/dashboard).
-This adapter calls the [Machines API](https://docs.dedaluslabs.ai/dcs/dm/dedalus-machines)
-directly. Hosted Sandbox Router availability is managed separately.
+Run commands on a persistent Linux VM. Set [`DEDALUS_API_KEY`](https://www.dedaluslabs.ai/dashboard/api-keys)
+on your server.
 
-## Route a task to Dedalus
+```sh
+npm install computesdk @computesdk/dedalus dedalus
+```
+
+## Sleep and wake
+
+Use `vm.instanceId` as `machine_id` in the [Dedalus SDK](https://docs.dedaluslabs.ai/sdk/dcs/typescript).
 
 ```typescript
 import { compute } from 'computesdk'
-import { dedalus } from '@computesdk/dedalus'
+import { dedalus as dedalusProvider } from '@computesdk/dedalus'
+import Dedalus from 'dedalus'
 
-compute.setConfig({ providers: [dedalus({ autosleep: '5m' })] })
-const vm = await compute.instances.create({ provider: 'dedalus', sizeClass: 'sm' })
+const client = compute({ provider: dedalusProvider() })
+const dedalus = new Dedalus()
+const vm = await client.instances.create({ sizeClass: 'sm' })
 try {
+  if (!vm.pause || !vm.resume) throw new Error('Provider does not support sleep and wake')
   await vm.filesystem.writeFile('/root/task.txt', 'ready')
-  await vm.pause!()
-  await vm.resume!()
-  console.log(await vm.filesystem.readFile('/root/task.txt'))
+  await vm.pause()
+  const { status } = await dedalus.machines.retrieve({ machine_id: vm.instanceId })
+  console.log(status.phase) // sleeping
+  await vm.resume()
+  console.log(await vm.filesystem.readFile('/root/task.txt')) // ready
 } finally {
   await vm.destroy()
 }
 ```
 
-For a trial, add `dedalus()` to your existing direct providers and pin selected
-creates with `provider: 'dedalus'`. Pinned requests forward errors to the caller.
-For priority fallback, use an unpinned create without a standard size, and set
-`providerStrategy: 'priority'` and `fallbackOnError: true`. Check `vm.provider`
-before recording timing and cost. Existing VMs stay on their original provider.
+Sleep stops processes. Files on the root disk persist. Files in `/tmp` do not.
 
-## Behavior
+## Optional fallback
 
-- The default is 1 vCPU, 1 GiB RAM and 10 GiB persistent storage. Use `sizeClass`
-  or `vcpus` and `memoryMiB`. Account quotas apply. Use `storageGiB` on the provider.
-- `runCommand` uses Bash as root in `/root`. The default command timeout is
-  300,000 ms. Use `cwd`, `env` and `timeout` per command. ComputeSDK provides
-  shell-based file operations. Truncated command output raises an error.
-- Sleep stops processes. Keep work on the root disk outside temporary mounts.
-  Storage charges can continue during sleep. Destroy completed machines.
-- `getUrl({ port: 3000 })` requests an organization-private HTTPS link.
-  Set `public: true` only for a service intended for anyone with the link.
-  The adapter never changes an existing port's visibility.
-- A ready custom image ID can be supplied as `templateId`. Snapshot restore,
-  separate volume mounts and native egress rules are unsupported.
+Pass a configured provider to try after Dedalus.
+
+```typescript
+import { compute, type Provider } from 'computesdk'
+import { dedalus } from '@computesdk/dedalus'
+
+export function createClient(fallbackProvider: Provider) {
+  return compute({ providers: [dedalus(), fallbackProvider], fallbackOnError: true })
+}
+```
+
+[Fallback](../reference/compute.md#fallbackonerror) applies only to `instances.create()`.
+Specifying `provider`, `sizeClass` or a required region disables it.
+Routing stops if creation is uncertain or cleanup fails.
+
+## Machine options
+
+- The adapter defaults to 1 vCPU, 1 GiB RAM, 10 GiB storage and five minutes
+  before idle sleep. Set `storageGiB` and `autosleep` on the provider.
+- At creation, use `sizeClass` or set `vcpus` and `memoryMiB`. Pass a ready image ID
+  as `templateId`. Snapshots, volume mounts and native egress rules are unsupported.
+- Commands run as root in `/root`. The default timeout is 300,000 ms. Timed-out
+  commands return exit code 124. [Truncated output](https://docs.dedaluslabs.ai/dcs/dm/executions)
+  raises an error, including for file reads.
+- `getUrl({ port: 3000 })` returns a private [application URL](https://docs.dedaluslabs.ai/dcs/dm/ports).
+  Send the `X-Dedalus-API-Key` header from your server. Use `protocol: 'wss'` for WebSockets.
+- For creation timestamps, use `client.instances.list()`. Reattached handles
+  report the last lifecycle transition as `createdAt`.
