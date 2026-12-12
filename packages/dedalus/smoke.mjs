@@ -3,10 +3,10 @@ import assert from 'node:assert/strict'
 import { setTimeout as delay } from 'node:timers/promises'
 import { compute } from 'computesdk'
 import Dedalus, { NotFoundError } from 'dedalus'
-import { dedalus } from './dist/index.mjs'
+import { dedalus as dedalusProvider } from './dist/index.mjs'
 
-const client = compute({ provider: dedalus() })
-const dcs = new Dedalus()
+const client = compute({ provider: dedalusProvider() })
+const dedalus = new Dedalus()
 const start = Date.now()
 const pass = step => console.log(`PASS ${step} (${Date.now() - start} ms elapsed)`)
 const before = await client.instances.list()
@@ -48,7 +48,7 @@ try {
   const [https, wss] = await Promise.all([
     vm.getUrl({ port: 3000 }), vm.getUrl({ port: 3000, protocol: 'wss' }),
   ])
-  const { items } = await dcs.machines.ports.list({ machine_id: id })
+  const { items } = await dedalus.machines.ports.list({ machine_id: id })
   assert.equal(items.length, 1)
   const [port] = items
   assert.equal(port.port, 3000)
@@ -66,7 +66,7 @@ try {
   const signal = AbortSignal.timeout(60_000)
   for (;;) {
     try {
-      const { status } = await dcs.machines.retrieve({ machine_id: id }, { signal })
+      const { status } = await dedalus.machines.retrieve({ machine_id: id }, { signal })
       if (status.phase === 'destroyed') break
     } catch (error) {
       if (error instanceof NotFoundError) break

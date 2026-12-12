@@ -67,14 +67,16 @@ describe('Dedalus API adapter', () => {
     expect(calls[6]).toMatchObject({ method: 'DELETE', path })
   })
 
-  it('keeps pinned creates on Dedalus and permits unpinned fallback after a billing rejection', async () => {
+  it('only tries the next provider for unpinned creates after a billing rejection', async () => {
     const denied = () => Response.json({ message: 'credit unavailable' }, { status: 402 })
-    mockApi(denied(), denied())
+    const calls = mockApi(denied(), denied(), denied())
     const { client, create } = multiProviderClient()
     await expect(client.instances.create({ provider: 'dedalus' })).rejects.toMatchObject({ status: 402 })
+    await expect(client.instances.create({ sizeClass: 'sm' })).rejects.toMatchObject({ status: 402 })
     expect(create).not.toHaveBeenCalled()
     expect((await client.instances.create()).provider).toBe('backup')
     expect(create).toHaveBeenCalledOnce()
+    expect(calls.map(c => c.method)).toEqual(['POST', 'POST', 'POST'])
   })
 
   it('lets the SDK retry a transient create with the same idempotency key', async () => {
@@ -95,6 +97,7 @@ describe('Dedalus API adapter', () => {
     ['empty body', new Response(null, { status: 204 })],
     ['missing ID', Response.json({ phase: 'accepted' }, { status: 202 })],
     ['unexpected redirect', new Response(null, { status: 303 })],
+    ['request timeout', Response.json({}, { status: 408, headers: { 'x-should-retry': 'false' } })],
     ['lost response', Response.json({}, { status: 503, headers: { 'x-should-retry': 'false' } })],
   ])('does not start another VM after an ambiguous create (%s)', async (_, response) => {
     const calls = mockApi(response)
@@ -113,13 +116,16 @@ describe('Dedalus API adapter', () => {
     await expect(vm!.filesystem.readFile('/tmp/file')).rejects.toThrow('truncated')
   })
 
-  it('cleans up a failed boot but never deletes on a rejected create', async () => {
-    const calls = mockApi({ machine_id }, { status: { phase: 'failed' } }, {},
-      Response.json({ message: 'credit unavailable' }, { status: 402 }))
-    const p = provider()
-    await expect(p.instances.create()).rejects.toThrow('failed')
-    await expect(p.instances.create()).rejects.toMatchObject({ status: 402 })
-    expect(calls.map(c => c.method)).toEqual(['POST', 'GET', 'DELETE', 'POST'])
+  it('only tries the next provider after a failed boot if cleanup succeeds', async () => {
+    const failed = { status: { phase: 'failed' } }
+    const calls = mockApi({ machine_id }, failed, Response.json({}, { status: 403 }),
+      { machine_id }, failed, { desired_state: 'destroyed' })
+    const { client, create } = multiProviderClient()
+    await expect(client.instances.create()).rejects.toMatchObject({ fallback: false })
+    expect(create).not.toHaveBeenCalled()
+    expect((await client.instances.create()).provider).toBe('backup')
+    expect(create).toHaveBeenCalledOnce()
+    expect(calls.map(c => c.method)).toEqual(['POST', 'GET', 'DELETE', 'POST', 'GET', 'DELETE'])
   })
 
   it('waits for sleep and wake, and requests only a private URL by default', async () => {

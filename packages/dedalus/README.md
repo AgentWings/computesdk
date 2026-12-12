@@ -1,10 +1,7 @@
 # @computesdk/dedalus
 
-Run commands on persistent Linux VMs with ComputeSDK and the official
-[Dedalus TypeScript SDK](https://docs.dedaluslabs.ai/sdk/dcs/typescript).
-Create a [Dedalus API key](https://www.dedaluslabs.ai/dashboard/api-keys)
-for an organization with Machines access and compute credit. Set
-`DEDALUS_API_KEY` in your Node.js process.
+Run commands on a persistent Linux VM. Set [`DEDALUS_API_KEY`](https://www.dedaluslabs.ai/dashboard/api-keys)
+on your server.
 
 ```sh
 npm install computesdk @computesdk/dedalus
@@ -25,27 +22,17 @@ try {
 }
 ```
 
-The adapter defaults to 1 vCPU, 1024 MiB RAM, 10 GiB storage and a five-minute
-idle window. Set `storageGiB`, `autosleep` or `apiKey` in `dedalus({ ... })`.
-Pass a standard `sizeClass` or set `vcpus` and `memoryMiB` at creation.
-Use `templateId` for a ready Dedalus image ID.
+`pause()` stops processes. Files on the root disk survive `resume()`.
+Storage charges can continue during sleep.
 
-Commands run as root. Keep control-plane credentials on the caller. Values passed
-through `envs` are sent with commands on the original handle and are readable by
-guest code. Pass them again as command `env` after reattaching.
+Keep API keys on the server. Guest commands can read `envs` on the original
+handle. After reconnecting, pass `env` per command.
 
-`pause()` sleeps the VM and stops compute billing. Storage above your plan's
-allowance remains billable. `resume()` restores the root disk, excluding
-temporary mounts such as `/tmp`. Restart processes after waking.
-
-`getUrl({ port: 3000 })` returns the private [application URL](https://docs.dedaluslabs.ai/dcs/dm/ports).
-Send the organization's API key in the `X-Dedalus-API-Key` request header from
-your server. Keep it out of client-side code and URLs.
+See the [provider guide](https://github.com/computesdk/computesdk/blob/main/docs/providers/dedalus.md)
+for configuration, private ports and optional fallback.
 
 ## Contributor checks
 
-From the workspace root, after building, run `pnpm --filter @computesdk/dedalus test`.
-For a billed check using one disposable VM, set `DEDALUS_API_KEY` and run
-`node packages/dedalus/smoke.mjs`. The script requests a private port and
-destroys the machine in a finally block. Setting `RUN_INTEGRATION=1` with the
-key enables the larger live conformance suite, which creates multiple machines.
+After building, run `pnpm --filter @computesdk/dedalus test`.
+With `DEDALUS_API_KEY` set, `node packages/dedalus/smoke.mjs` creates and
+deletes one billable Machine. `RUN_INTEGRATION=1` enables the larger live suite.
